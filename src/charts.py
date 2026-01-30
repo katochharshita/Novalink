@@ -401,3 +401,232 @@ def create_waste_over_time_chart(action_log, category_name=None):
     )
     
     return fig
+
+
+def get_waste_savings_timeseries(products, recommendations, action_log, days=30):
+    """Build 30-day time series for Waste & Savings Trends (derived from action_log + sample)."""
+    from datetime import datetime, timedelta
+    from collections import defaultdict
+    
+    today = datetime.now().date()
+    start = today - timedelta(days=days)
+    daily_waste_avoided = defaultdict(float)
+    daily_revenue_saved = defaultdict(float)
+    daily_waste_amount = defaultdict(float)
+    
+    for log_entry in action_log or []:
+        if log_entry.get('action') != 'approved':
+            continue
+        try:
+            ts = log_entry.get('timestamp', '')
+            if ts:
+                dt = datetime.fromisoformat(ts.replace('Z', '+00:00'))
+                d = dt.date()
+                if start <= d <= today:
+                    daily_waste_avoided[d.isoformat()] += log_entry.get('waste_avoided_kg', 0)
+                    daily_revenue_saved[d.isoformat()] += log_entry.get('revenue_eur', 0)
+        except Exception:
+            pass
+    
+    # Baseline waste from recommendations (for days with no decisions)
+    total_baseline_waste = sum(
+        recommendations.get(pid, {}).get('baseline_projection', {}).get('expected_waste_kg', 0)
+        for pid in products['product_id']
+    )
+    total_potential_saved = 0
+    for pid in products['product_id']:
+        rec = recommendations.get(pid, {})
+        if not rec:
+            continue
+        baseline = rec.get('baseline_projection', {})
+        action = rec.get('recommended_action', 'NO_ACTION')
+        scenario_key = None
+        if action == 'DISCOUNT' and rec.get('recommended_discount_pct') == 10:
+            scenario_key = 'DISCOUNT_TODAY_10'
+        elif action == 'DISCOUNT' and rec.get('recommended_discount_pct') == 20:
+            scenario_key = 'DISCOUNT_TOMORROW_20'
+        elif action == 'BUNDLE':
+            scenario_key = 'BUNDLE_2FOR1'
+        elif action == 'DONATE':
+            scenario_key = 'DONATE_TODAY'
+        if scenario_key and scenario_key in rec.get('scenarios', {}):
+            s = rec['scenarios'][scenario_key]
+            total_potential_saved += max(0, baseline.get('expected_waste_kg', 0) - s.get('expected_waste_kg', 0))
+    
+    dates = [(start + timedelta(days=i)).isoformat() for i in range(days + 1)]
+    per_day_baseline = total_baseline_waste / (days + 1) if days else 0
+    per_day_saved = total_potential_saved / (days + 1) if days else 0
+    
+    waste_avoided = []
+    revenue_saved = []
+    waste_amount = []
+    cum_rev = 0
+    for d in dates:
+        waste_avoided.append(daily_waste_avoided.get(d, per_day_saved * 0.3))
+        rev = daily_revenue_saved.get(d, 0)
+        if rev == 0 and per_day_saved > 0:
+            rev = (total_potential_saved * 0.02) / (days + 1)
+        cum_rev += rev
+        revenue_saved.append(cum_rev)
+        waste_amount.append(max(0, per_day_baseline - daily_waste_avoided.get(d, 0)))
+    
+    return {
+        'dates': dates,
+        'waste_avoided': waste_avoided,
+        'revenue_saved': revenue_saved,
+        'waste_amount': waste_amount,
+    }
+
+
+def create_waste_savings_trends_chart(products, recommendations, action_log=None, days=30):
+    """Combined chart: bars Waste Avoided, line Revenue Saved, line Waste Amount. Clean styling, hover tooltips."""
+    data = get_waste_savings_timeseries(products, recommendations, action_log or [], days=days)
+    dates = data['dates']
+    waste_avoided = data['waste_avoided']
+    revenue_saved = data['revenue_saved']
+    waste_amount = data['waste_amount']
+    
+    fig = go.Figure()
+    fig.add_trace(go.Bar(
+        x=dates,
+        y=waste_avoided,
+        name='Waste Avoided',
+        marker_color='#f9ab00',
+        opacity=0.9,
+        hovertemplate='%{x}<br>Waste avoided: %{y:.2f} kg<extra></extra>'
+    ))
+    fig.add_trace(go.Scatter(
+        x=dates,
+        y=revenue_saved,
+        name='Revenue Saved',
+        mode='lines+markers',
+        line=dict(color='#34a853', width=2.5),
+        marker=dict(size=6),
+        yaxis='y2',
+        hovertemplate='%{x}<br>Revenue saved: €%{y:,.0f}<extra></extra>'
+    ))
+    fig.add_trace(go.Scatter(
+        x=dates,
+        y=waste_amount,
+        name='Waste Amount',
+        mode='lines',
+        line=dict(color='#ea4335', width=1.5, dash='dot'),
+        yaxis='y',
+        hovertemplate='%{x}<br>Waste amount: %{y:.2f} kg<extra></extra>'
+    ))
+    
+    fig.update_layout(
+        title='Waste & Savings Trends',
+        template='plotly_white',
+        height=380,
+        margin=dict(l=50, r=50, t=50, b=50),
+        legend=dict(orientation='h', yanchor='bottom', y=1.02, xanchor='right', x=1),
+        xaxis=dict(title='', tickangle=-45),
+        yaxis=dict(title='kg', side='left'),
+        yaxis2=dict(title='€', side='right', overlaying='y', showgrid=False),
+        hovermode='x unified'
+    )
+    return fig
+
+
+def create_waste_breakdown_donut_chart(category_values_eur, title='Waste Breakdown'):
+    """Donut chart by category with total in center. category_values_eur: { 'Dairy': 10275, 'Meat': 6645 }."""
+    if not category_values_eur:
+        fig = go.Figure()
+        fig.update_layout(title=title, height=320, template='plotly_white')
+        return fig
+    
+    labels = list(category_values_eur.keys())
+    values = list(category_values_eur.values())
+    total = sum(values)
+    colors = ['#34a853', '#1a73e8', '#f9ab00', '#ea4335', '#9334e6'][:len(labels)]
+    
+    fig = go.Figure(data=[go.Pie(
+        labels=labels,
+        values=values,
+        hole=0.6,
+        marker=dict(colors=colors),
+        textinfo='label+percent',
+        hovertemplate='%{label}<br>€%{value:,.0f} (%{percent})<extra></extra>'
+    )])
+    fig.update_layout(
+        title=title,
+        height=320,
+        margin=dict(l=20, r=20, t=40, b=20),
+        template='plotly_white',
+        showlegend=True,
+        legend=dict(orientation='h', yanchor='top', y=-0.05),
+        annotations=[dict(text=f'€{total:,.0f}', x=0.5, y=0.5, font_size=16, showarrow=False)]
+    )
+    return fig
+
+
+def create_waste_breakdown_horizontal_chart(category_values_eur, title='Waste Breakdown'):
+    """Horizontal bar chart by category (€ saved or kg avoided)."""
+    if not category_values_eur:
+        fig = go.Figure()
+        fig.update_layout(title=title, height=280, template='plotly_white')
+        return fig
+    
+    categories = list(category_values_eur.keys())
+    values = list(category_values_eur.values())
+    total = sum(values)
+    pcts = [100 * v / total for v in values] if total else [0] * len(values)
+    colors = ['#1a73e8', '#34a853', '#f9ab00'][:len(categories)]
+    
+    fig = go.Figure()
+    fig.add_trace(go.Bar(
+        y=categories,
+        x=values,
+        orientation='h',
+        marker_color=colors,
+        text=[f'€{v:,.0f} ({p:.0f}%)' for v, p in zip(values, pcts)],
+        textposition='outside',
+        hovertemplate='%{y}<br>€%{x:,.0f}<extra></extra>'
+    ))
+    fig.update_layout(
+        title=title,
+        height=280,
+        margin=dict(l=80, r=80, t=40, b=40),
+        template='plotly_white',
+        xaxis=dict(title='€'),
+        yaxis=dict(autorange='reversed')
+    )
+    return fig
+
+
+def create_discount_impact_chart(discount_pcts, sell_through_pcts, waste_avoided_kg):
+    """Single chart: Discount % vs Sell-through (%) and Waste avoided (kg). Clean, live-updating."""
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=discount_pcts,
+        y=sell_through_pcts,
+        mode='lines+markers',
+        name='Predicted sell-through (%)',
+        line=dict(color='#1a73e8', width=2.5),
+        marker=dict(size=8),
+        yaxis='y',
+        hovertemplate='Discount %{x}<br>Sell-through %{y:.1f}%<extra></extra>'
+    ))
+    fig.add_trace(go.Scatter(
+        x=discount_pcts,
+        y=waste_avoided_kg,
+        mode='lines+markers',
+        name='Waste avoided (kg)',
+        line=dict(color='#34a853', width=2),
+        marker=dict(size=6),
+        yaxis='y2',
+        hovertemplate='Discount %{x}<br>Waste avoided %{y:.2f} kg<extra></extra>'
+    ))
+    fig.update_layout(
+        title='Discount % vs Sell-through & Waste avoided',
+        template='plotly_white',
+        height=280,
+        margin=dict(l=50, r=50, t=40, b=40),
+        legend=dict(orientation='h', yanchor='bottom', y=1.02),
+        xaxis=dict(title='Discount (%)'),
+        yaxis=dict(title='Sell-through (%)', side='left'),
+        yaxis2=dict(title='Waste avoided (kg)', side='right', overlaying='y', showgrid=False),
+        hovermode='x unified'
+    )
+    return fig
