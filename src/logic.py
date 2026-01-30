@@ -14,7 +14,6 @@ Expiry rule:
 """
 
 import pandas as pd
-from datetime import datetime, timedelta
 
 def is_expired(days_to_expiry):
     """True if product is at or past expiry (no discount/bundle allowed)."""
